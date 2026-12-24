@@ -33,9 +33,13 @@ VOLUME = CFG.get("RAILWAY_VOLUME_MOUNT_PATH")
 STATE = Path(VOLUME or DIR) / "state.json"
 FORGETS = "RAILWAY_PROJECT_ID" in CFG and not VOLUME  # Volume'siz Railway qayta yonganda fayllar o'chadi
 
-ORDER = re.compile(r"\b([A-Z]{2,}-\d{6}-\d+)\b(?:\s*\((\d+)/(\d+)\))?")
+# Buyurtma raqami: FE-261222-0018, FE-1234, №1234, #1234; yonida (1/2) bo'lishi mumkin
+ORDER = re.compile(r"((?:\b[A-ZА-Я]+-|№\s*|#)\d{3,}(?:-\d+)*)(?:\s*\((\d+)/(\d+)\))?", re.I)
+TITLE = re.compile(r"yangi\s+buyurtma|янги\s+буюртма|новый\s+заказ", re.I)
 # "C" lotincha ham, kirillcha ham bo'lishi mumkin
 ONE_C = re.compile(r"1[CС]\s*dagi mahsulotlar\s*\(\s*[1-9]|1[CС]:\s*\d", re.I)
+# Sarlavhasi boshqacha bo'lsa ham chek ekanini bildiradi: bo'sh bo'lmagan 1C bo'limi yoki 1C kodli ro'yxat qatori
+RECEIPT = re.compile(r"1[CС]\s*dagi mahsulotlar\s*\(\s*[1-9]|^\s*\d+\.\s.*1[CС]:\s*\d", re.I | re.M)
 COMMAND = re.compile(r"/(manba|qabul)(?:@\w+)?\s*$", re.I)
 ANONYMOUS_ADMIN = 1087968824
 CONTINUATION_SEC = 120
@@ -152,10 +156,14 @@ def handle(msg):
         return
 
     sender, mid = msg.get("from", {}).get("id"), msg["message_id"]
-    first_line = text.splitlines()[0]
-    head = ORDER.search(first_line)
+    head = None
+    for line in text.splitlines()[:3]:
+        found = ORDER.search(line)
+        if found and (found[2] or TITLE.search(line)):
+            head = found
+            break
     prev = last.get(chat, {})
-    if head and (head[2] or "yangi buyurtma" in first_line.lower()):
+    if head:
         oid = f"{head[1]} ({chat})"
         order = S["orders"].setdefault(oid, {"chat": chat, "one_c": False, "wait": [], "sent": []})
         last[chat] = {"id": oid, "sender": sender, "date": msg["date"], "left": int(head[3] or 1) - int(head[2] or 1)}
@@ -164,7 +172,11 @@ def handle(msg):
         oid = prev["id"]
         order = S["orders"][oid]
         prev["left"] -= 1
+    elif RECEIPT.search(text):
+        oid = f"xabar {mid} ({chat})"
+        order = S["orders"].setdefault(oid, {"chat": chat, "one_c": False, "wait": [], "sent": []})
     else:
+        log(f"xabar {mid} ({chat}): chek emas, o'tkazib yuborildi")
         return
 
     if mid not in order["wait"] + order["sent"]:
