@@ -1,14 +1,14 @@
-"""Buyurtma guruhlaridagi 1C mahsuloti bor cheklarni bitta qabul guruhiga ko'chiradi.
+"""Buyurtma guruhlaridagi 1C mahsuloti bor cheklarni qabul guruhlariga ko'chiradi.
 
 Ishga tushirish: python bot.py
 Kerakli o'zgaruvchilar (.env faylida yoki serverning Variables bo'limida):
   BOT_TOKEN                       BotFather bergan token
-  SOURCE_ID, TARGET_ID, OWNER_ID  ixtiyoriy boshlang'ich sozlama, SOURCE_ID vergul bilan bir nechta bo'lishi mumkin
+  SOURCE_ID, TARGET_ID            ixtiyoriy: doim ulangan guruhlar, vergul bilan bir nechta bo'lishi mumkin
+  OWNER_ID                        ixtiyoriy: yangi qabul guruhini qo'sha oladigan odam
 Railway'da Volume ulansa, /manba va /qabul sozlamalari qayta yonganda ham saqlanadi.
 Sozlash: botni guruhlarga admin qilib qo'shing, keyin
   buyurtmalar tushadigan har bir guruhda  /manba   (istalgancha guruh)
-  cheklar boradigan guruhda               /qabul   (bitta guruh)
-Manbani uzish uchun botni o'sha guruhdan chiqarib yuboring.
+  cheklar boradigan har bir guruhda       /qabul   (istalgancha guruh)
 """
 import http.client
 import json
@@ -44,10 +44,15 @@ COMMAND = re.compile(r"/(manba|qabul)(?:@\w+)?\s*$", re.I)
 ANONYMOUS_ADMIN = 1087968824
 CONTINUATION_SEC = 120
 
+
+def ids(name):
+    return [int(x) for x in CFG.get(name, "").split(",") if x.strip()]
+
+
 S = {
-    "owner": int(CFG.get("OWNER_ID") or 0) or None,
-    "target": int(CFG.get("TARGET_ID") or 0) or None,
-    "sources": [int(x) for x in CFG.get("SOURCE_ID", "").split(",") if x.strip()],
+    "owner": next(iter(ids("OWNER_ID")), None),
+    "sources": [],
+    "targets": [],
     "offset": 0,
     "orders": {},
 }
@@ -66,6 +71,20 @@ def save():
     tmp = STATE.with_suffix(".tmp")
     tmp.write_text(json.dumps(S, ensure_ascii=False), "utf-8")
     tmp.replace(STATE)
+
+
+def load():
+    if STATE.exists():
+        old = json.loads(STATE.read_text("utf-8"))
+        if "target" in old:  # bitta qabul guruhli eski format
+            target = old.pop("target")
+            old["targets"] = [target] if target else []
+            for order in old["orders"].values():
+                order["seen"] = order["wait"] + order.pop("sent")
+                order["new"], order["wait"] = order["wait"], []
+        S.update(old)
+    S["targets"] = list(dict.fromkeys(S["targets"] + ids("TARGET_ID")))
+    S["sources"] = [c for c in dict.fromkeys(S["sources"] + ids("SOURCE_ID")) if c not in S["targets"]]
 
 
 def api(method, **params):
@@ -111,7 +130,7 @@ def setup(msg, role):
     if user == ANONYMOUS_ADMIN or "sender_chat" in msg:
         user = None
     if role == "manba":  # hammaga ochiq, eski manbalar ham ulangan holda qoladi
-        if chat == S["target"]:
+        if chat in S["targets"]:
             return reply("Bu guruh 1C cheklarini qabul qiladi, uni manba qilib bo'lmaydi.")
         if not is_admin(chat, int(TOKEN.split(":")[0])):
             return reply("Avval meni shu guruhda admin qiling, keyin buyruqni qayta yozing.")
@@ -119,17 +138,19 @@ def setup(msg, role):
             S["sources"].append(chat)
         text = f"✅ Buyurtmalarni shu guruhdan olaman. Ulangan manbalar: {len(S['sources'])} ta."
     else:
-        # Qabul guruhini faqat birinchi sozlagan odam almashtiradi:
-        # begona odam mijozlar chekini o'z guruhiga burib yubormasin
-        if S["target"] not in (None, chat) and (S["owner"] is None or user != S["owner"]):
-            return reply("Qabul guruhi allaqachon ulangan. Uni faqat birinchi sozlagan odam almashtira oladi.")
-        S["owner"], S["target"] = S["owner"] or user, chat
+        # Yangi qabul guruhini faqat birinchi sozlagan odam qo'shadi:
+        # begona odam mijozlar chekini o'z guruhiga olib ketmasin
+        if S["targets"] and chat not in S["targets"] and (S["owner"] is None or user != S["owner"]):
+            return reply("Yangi qabul guruhini faqat botni birinchi sozlagan odam qo'sha oladi.")
+        S["owner"] = S["owner"] or user
+        if chat not in S["targets"]:
+            S["targets"].append(chat)
         if chat in S["sources"]:
             S["sources"].remove(chat)
-        text = "✅ 1C cheklarini shu guruhga yuboraman."
+        text = f"✅ 1C cheklarini shu guruhga yuboraman. Ulangan qabul guruhlari: {len(S['targets'])} ta."
     save()
     log(f"/{role}: {msg['chat'].get('title')} ({chat})")
-    if not S["target"]:
+    if not S["targets"]:
         text += "\nEndi cheklar boradigan guruhda /qabul deb yozing."
     elif not S["sources"]:
         text += "\nEndi buyurtmalar tushadigan guruhda /manba deb yozing."
@@ -144,10 +165,11 @@ def handle(msg):
     chat = msg["chat"]["id"]
     if "migrate_to_chat_id" in msg:  # guruh superguruhga aylansa, ID o'zgaradi
         new = msg["migrate_to_chat_id"]
-        S["sources"] = [new if c == chat else c for c in S["sources"]]
-        S["target"] = new if S["target"] == chat else S["target"]
+        for key in ("sources", "targets"):
+            S[key] = [new if c == chat else c for c in S[key]]
         for order in S["orders"].values():
             order["chat"] = new if order["chat"] == chat else order["chat"]
+            order["wait"] = [[new if c == chat else c, mid] for c, mid in order["wait"]]
         return
     text = (msg.get("text") or msg.get("caption") or "").strip()
     if cmd := COMMAND.match(text):
@@ -165,7 +187,7 @@ def handle(msg):
     prev = last.get(chat, {})
     if head:
         oid = f"{head[1]} ({chat})"
-        order = S["orders"].setdefault(oid, {"chat": chat, "one_c": False, "wait": [], "sent": []})
+        order = S["orders"].setdefault(oid, {"chat": chat, "one_c": False, "seen": [], "new": [], "wait": []})
         last[chat] = {"id": oid, "sender": sender, "date": msg["date"], "left": int(head[3] or 1) - int(head[2] or 1)}
     elif (prev.get("left", 0) > 0 and prev["sender"] == sender
           and msg["date"] - prev["date"] <= CONTINUATION_SEC):
@@ -174,13 +196,14 @@ def handle(msg):
         prev["left"] -= 1
     elif RECEIPT.search(text):
         oid = f"xabar {mid} ({chat})"
-        order = S["orders"].setdefault(oid, {"chat": chat, "one_c": False, "wait": [], "sent": []})
+        order = S["orders"].setdefault(oid, {"chat": chat, "one_c": False, "seen": [], "new": [], "wait": []})
     else:
         log(f"xabar {mid} ({chat}): chek emas, o'tkazib yuborildi")
         return
 
-    if mid not in order["wait"] + order["sent"]:
-        order["wait"].append(mid)
+    if mid not in order["seen"]:
+        order["seen"].append(mid)
+        order["new"].append(mid)
     order["one_c"] = order["one_c"] or bool(ONE_C.search(text))
     log(f"{oid}: chek keldi, 1C {'bor' if order['one_c'] else 'yoq'}")
     while len(S["orders"]) > 500:
@@ -188,29 +211,35 @@ def handle(msg):
 
 
 def flush():
-    """1C mahsuloti bor buyurtmalarning hali yuborilmagan qismlarini yuboradi."""
-    if not S["target"]:
+    """1C mahsuloti bor buyurtmalarning hali yuborilmagan qismlarini har bir qabul guruhiga yuboradi."""
+    if not S["targets"]:
         return
+    failed = set()  # ishlamayotgan guruh qolganlariga xalaqit bermaydi, keyingi aylanishda qayta uriniladi
     for oid, order in S["orders"].items():
-        while order["one_c"] and order["wait"]:
-            mid = min(order["wait"])
+        if order["one_c"] and order["new"]:
+            order["wait"] += [[target, mid] for target in S["targets"] for mid in sorted(order["new"])]
+            order["new"] = []
+            save()
+        for item in list(order["wait"]):
+            target, mid = item
+            if target in failed:
+                continue
             try:
-                api("copyMessage", chat_id=S["target"], from_chat_id=order["chat"], message_id=mid)
-                log(f"{oid}: yuborildi")
+                api("copyMessage", chat_id=target, from_chat_id=order["chat"], message_id=mid)
+                log(f"{oid}: {target} ga yuborildi")
             except ApiError as e:
-                log(f"{oid}: yuborilmadi: {e}")
+                log(f"{oid}: {target} ga yuborilmadi: {e}")
                 if "message to copy not found" not in str(e).lower():
-                    break  # keyingi aylanishda qayta urinadi
-            order["wait"].remove(mid)
-            order["sent"].append(mid)
+                    failed.add(target)
+                    continue
+            order["wait"].remove(item)
             save()
 
 
 def main():
     sys.stdout.reconfigure(encoding="utf-8")
-    if STATE.exists():
-        S.update(json.loads(STATE.read_text("utf-8")))
-    log(f"@{api('getMe')['username']} ishga tushdi. Manba: {S['sources']}, qabul: {S['target']}")
+    load()
+    log(f"@{api('getMe')['username']} ishga tushdi. Manba: {S['sources']}, qabul: {S['targets']}")
     if FORGETS:
         log("DIQQAT: Volume ulanmagan, /manba va /qabul sozlamalari qayta yonganda unutiladi")
     while True:
