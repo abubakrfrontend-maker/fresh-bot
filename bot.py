@@ -1,12 +1,14 @@
-"""Buyurtma guruhidagi 1C mahsuloti bor cheklarni ikkinchi guruhga ko'chiradi.
+"""Buyurtma guruhlaridagi 1C mahsuloti bor cheklarni bitta qabul guruhiga ko'chiradi.
 
 Ishga tushirish: python bot.py
 Kerakli o'zgaruvchilar (.env faylida yoki serverning Variables bo'limida):
   BOT_TOKEN                       BotFather bergan token
-  SOURCE_ID, TARGET_ID, OWNER_ID  ixtiyoriy: server qayta yonganda guruhlar ulangan holda qoladi
-Sozlash: botni ikkala guruhga admin qilib qo'shing, keyin
-  buyurtmalar tushadigan guruhda  /manba
-  cheklar boradigan guruhda       /qabul
+  SOURCE_ID, TARGET_ID, OWNER_ID  ixtiyoriy boshlang'ich sozlama, SOURCE_ID vergul bilan bir nechta bo'lishi mumkin
+Railway'da Volume ulansa, /manba va /qabul sozlamalari qayta yonganda ham saqlanadi.
+Sozlash: botni guruhlarga admin qilib qo'shing, keyin
+  buyurtmalar tushadigan har bir guruhda  /manba   (istalgancha guruh)
+  cheklar boradigan guruhda               /qabul   (bitta guruh)
+Manbani uzish uchun botni o'sha guruhdan chiqarib yuboring.
 """
 import http.client
 import json
@@ -20,13 +22,16 @@ import urllib.request
 from pathlib import Path
 
 DIR = Path(__file__).resolve().parent
-STATE = DIR / "state.json"
 ENV = DIR / ".env"
 CFG = {**dict(line.strip().split("=", 1) for line in (ENV.read_text("utf-8").splitlines() if ENV.exists() else [])
               if "=" in line), **os.environ}
 TOKEN = CFG.get("BOT_TOKEN", "").strip()
 if not TOKEN:
     sys.exit("BOT_TOKEN topilmadi: .env fayliga yoki serverning Variables bo'limiga yozing")
+
+VOLUME = CFG.get("RAILWAY_VOLUME_MOUNT_PATH")
+STATE = Path(VOLUME or DIR) / "state.json"
+FORGETS = "RAILWAY_PROJECT_ID" in CFG and not VOLUME  # Volume'siz Railway qayta yonganda fayllar o'chadi
 
 ORDER = re.compile(r"\b([A-Z]{2,}-\d{6}-\d+)\b(?:\s*\((\d+)/(\d+)\))?")
 # "C" lotincha ham, kirillcha ham bo'lishi mumkin
@@ -35,10 +40,14 @@ COMMAND = re.compile(r"/(manba|qabul)(?:@\w+)?\s*$", re.I)
 ANONYMOUS_ADMIN = 1087968824
 CONTINUATION_SEC = 120
 
-S = {key: int(CFG[name]) if CFG.get(name) else None
-     for key, name in (("owner", "OWNER_ID"), ("source", "SOURCE_ID"), ("target", "TARGET_ID"))}
-S |= {"offset": 0, "orders": {}}
-last = {}  # oxirgi ko'p qismli chek: sarlavhasiz davomini tanish uchun
+S = {
+    "owner": int(CFG.get("OWNER_ID") or 0) or None,
+    "target": int(CFG.get("TARGET_ID") or 0) or None,
+    "sources": [int(x) for x in CFG.get("SOURCE_ID", "").split(",") if x.strip()],
+    "offset": 0,
+    "orders": {},
+}
+last = {}  # guruh -> oxirgi ko'p qismli chek: sarlavhasiz davomini tanish uchun
 
 
 class ApiError(Exception):
@@ -97,50 +106,64 @@ def setup(msg, role):
         return reply("Bu buyruqni guruh ichida yozing.")
     if user == ANONYMOUS_ADMIN or "sender_chat" in msg:
         user = None
-    key, other = ("source", "target") if role == "manba" else ("target", "source")
-    # Buyruq hammaga ochiq, lekin ulangan guruhni boshqasiga faqat birinchi sozlagan
-    # odam almashtiradi: begona odam mijozlar chekini o'z guruhiga burib yubormasin
-    if S[key] not in (None, chat) and (S["owner"] is None or user != S["owner"]):
-        return reply("Boshqa guruh allaqachon ulangan. Uni faqat botni birinchi sozlagan odam almashtira oladi.")
-    if role == "manba" and not is_admin(chat, int(TOKEN.split(":")[0])):
-        return reply("Avval meni shu guruhda admin qiling, keyin buyruqni qayta yozing.")
-
-    S["owner"], S[key] = S["owner"] or user, chat
-    if S[other] == chat:
-        S[other] = None
+    if role == "manba":  # hammaga ochiq, eski manbalar ham ulangan holda qoladi
+        if chat == S["target"]:
+            return reply("Bu guruh 1C cheklarini qabul qiladi, uni manba qilib bo'lmaydi.")
+        if not is_admin(chat, int(TOKEN.split(":")[0])):
+            return reply("Avval meni shu guruhda admin qiling, keyin buyruqni qayta yozing.")
+        if chat not in S["sources"]:
+            S["sources"].append(chat)
+        text = f"✅ Buyurtmalarni shu guruhdan olaman. Ulangan manbalar: {len(S['sources'])} ta."
+    else:
+        # Qabul guruhini faqat birinchi sozlagan odam almashtiradi:
+        # begona odam mijozlar chekini o'z guruhiga burib yubormasin
+        if S["target"] not in (None, chat) and (S["owner"] is None or user != S["owner"]):
+            return reply("Qabul guruhi allaqachon ulangan. Uni faqat birinchi sozlagan odam almashtira oladi.")
+        S["owner"], S["target"] = S["owner"] or user, chat
+        if chat in S["sources"]:
+            S["sources"].remove(chat)
+        text = "✅ 1C cheklarini shu guruhga yuboraman."
     save()
     log(f"/{role}: {msg['chat'].get('title')} ({chat})")
-    done = "✅ Buyurtmalarni shu guruhdan olaman." if role == "manba" else "✅ 1C cheklarini shu guruhga yuboraman."
-    todo = "/qabul" if role == "manba" else "/manba"
-    reply(done + ("\nBot tayyor." if S[other] else f"\nEndi ikkinchi guruhda {todo} deb yozing."))
+    if not S["target"]:
+        text += "\nEndi cheklar boradigan guruhda /qabul deb yozing."
+    elif not S["sources"]:
+        text += "\nEndi buyurtmalar tushadigan guruhda /manba deb yozing."
+    else:
+        text += "\nBot tayyor."
+    if FORGETS:
+        text += "\n⚠️ Serverga Volume ulanmagan: bot qayta yonsa, buyruqni yana yozish kerak bo'ladi."
+    reply(text)
 
 
 def handle(msg):
-    global last
     chat = msg["chat"]["id"]
     if "migrate_to_chat_id" in msg:  # guruh superguruhga aylansa, ID o'zgaradi
-        for key in ("source", "target"):
-            if S[key] == chat:
-                S[key] = msg["migrate_to_chat_id"]
+        new = msg["migrate_to_chat_id"]
+        S["sources"] = [new if c == chat else c for c in S["sources"]]
+        S["target"] = new if S["target"] == chat else S["target"]
+        for order in S["orders"].values():
+            order["chat"] = new if order["chat"] == chat else order["chat"]
         return
     text = (msg.get("text") or msg.get("caption") or "").strip()
     if cmd := COMMAND.match(text):
         return setup(msg, cmd[1].lower())
-    if chat != S["source"] or not text:
+    if chat not in S["sources"] or not text:
         return
 
     sender, mid = msg.get("from", {}).get("id"), msg["message_id"]
     first_line = text.splitlines()[0]
     head = ORDER.search(first_line)
+    prev = last.get(chat, {})
     if head and (head[2] or "yangi buyurtma" in first_line.lower()):
-        oid = head[1]
-        order = S["orders"].setdefault(oid, {"one_c": False, "wait": [], "sent": []})
-        last = {"id": oid, "sender": sender, "date": msg["date"], "left": int(head[3] or 1) - int(head[2] or 1)}
-    elif (last.get("left", 0) > 0 and last["sender"] == sender
-          and msg["date"] - last["date"] <= CONTINUATION_SEC):
-        oid = last["id"]
+        oid = f"{head[1]} ({chat})"
+        order = S["orders"].setdefault(oid, {"chat": chat, "one_c": False, "wait": [], "sent": []})
+        last[chat] = {"id": oid, "sender": sender, "date": msg["date"], "left": int(head[3] or 1) - int(head[2] or 1)}
+    elif (prev.get("left", 0) > 0 and prev["sender"] == sender
+          and msg["date"] - prev["date"] <= CONTINUATION_SEC):
+        oid = prev["id"]
         order = S["orders"][oid]
-        last["left"] -= 1
+        prev["left"] -= 1
     else:
         return
 
@@ -154,13 +177,13 @@ def handle(msg):
 
 def flush():
     """1C mahsuloti bor buyurtmalarning hali yuborilmagan qismlarini yuboradi."""
-    if not (S["source"] and S["target"]):
+    if not S["target"]:
         return
     for oid, order in S["orders"].items():
         while order["one_c"] and order["wait"]:
             mid = min(order["wait"])
             try:
-                api("copyMessage", chat_id=S["target"], from_chat_id=S["source"], message_id=mid)
+                api("copyMessage", chat_id=S["target"], from_chat_id=order["chat"], message_id=mid)
                 log(f"{oid}: yuborildi")
             except ApiError as e:
                 log(f"{oid}: yuborilmadi: {e}")
@@ -175,7 +198,9 @@ def main():
     sys.stdout.reconfigure(encoding="utf-8")
     if STATE.exists():
         S.update(json.loads(STATE.read_text("utf-8")))
-    log(f"@{api('getMe')['username']} ishga tushdi. Manba: {S['source']}, qabul: {S['target']}")
+    log(f"@{api('getMe')['username']} ishga tushdi. Manba: {S['sources']}, qabul: {S['target']}")
+    if FORGETS:
+        log("DIQQAT: Volume ulanmagan, /manba va /qabul sozlamalari qayta yonganda unutiladi")
     while True:
         updates = api("getUpdates", offset=S["offset"], timeout=50, allowed_updates=["message", "my_chat_member"])
         for u in updates:
