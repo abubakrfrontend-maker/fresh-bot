@@ -9,6 +9,7 @@ Railway'da Volume ulansa, /manba va /qabul sozlamalari qayta yonganda ham saqlan
 Sozlash: botni guruhlarga admin qilib qo'shing, keyin
   buyurtmalar tushadigan har bir guruhda  /manba   (istalgancha guruh)
   cheklar boradigan har bir guruhda       /qabul   (istalgancha guruh)
+Adashsangiz, o'sha guruhda ikkinchi buyruqni yozing. Uzish uchun botni guruhdan chiqaring.
 """
 import http.client
 import json
@@ -83,8 +84,9 @@ def load():
                 order["seen"] = order["wait"] + order.pop("sent")
                 order["new"], order["wait"] = order["wait"], []
         S.update(old)
-    S["targets"] = list(dict.fromkeys(S["targets"] + ids("TARGET_ID")))
-    S["sources"] = [c for c in dict.fromkeys(S["sources"] + ids("SOURCE_ID")) if c not in S["targets"]]
+    # Variables'da yozilgan guruhning vazifasi xotiradagidan ustun
+    for key, name, other in (("sources", "SOURCE_ID", "TARGET_ID"), ("targets", "TARGET_ID", "SOURCE_ID")):
+        S[key] = [c for c in dict.fromkeys(S[key] + ids(name)) if c in ids(name) or c not in ids(other)]
 
 
 def api(method, **params):
@@ -119,6 +121,27 @@ def is_admin(chat, user):
     return api("getChatMember", chat_id=chat, user_id=user)["status"] in ("creator", "administrator")
 
 
+def is_owner(user):
+    return S["owner"] is not None and user == S["owner"]
+
+
+def disconnect(chat):
+    for key in ("sources", "targets"):
+        S[key] = [c for c in S[key] if c != chat]
+    for order in S["orders"].values():
+        order["wait"] = [item for item in order["wait"] if item[0] != chat]
+
+
+def membership(update):
+    chat, status = update["chat"], update["new_chat_member"]["status"]
+    log(f"Guruh: {chat.get('title')} ({chat['id']}), botning holati: {status}")
+    # Oddiy guruh superguruhga aylanayotganda ham "left" kelishi mumkin, shuning uchun faqat superguruh uziladi
+    if (status in ("left", "kicked") and chat["type"] == "supergroup" and chat["id"] in S["sources"] + S["targets"]
+            and chat["id"] not in ids("SOURCE_ID") + ids("TARGET_ID")):
+        disconnect(chat["id"])
+        log(f"Guruh uzildi: {chat.get('title')} ({chat['id']})")
+
+
 def setup(msg, role):
     chat, user = msg["chat"]["id"], msg.get("from", {}).get("id")
 
@@ -129,24 +152,26 @@ def setup(msg, role):
         return reply("Bu buyruqni guruh ichida yozing.")
     if user == ANONYMOUS_ADMIN or "sender_chat" in msg:
         user = None
+    if chat in ids("TARGET_ID" if role == "manba" else "SOURCE_ID"):
+        return reply("Bu guruhning vazifasi server sozlamasida (Variables) yozilgan, uni faqat o'sha yerda almashtirish mumkin.")
     if role == "manba":  # hammaga ochiq, eski manbalar ham ulangan holda qoladi
-        if chat in S["targets"]:
-            return reply("Bu guruh 1C cheklarini qabul qiladi, uni manba qilib bo'lmaydi.")
+        if chat in S["targets"] and not is_owner(user):
+            return reply("Bu qabul guruhi. Uni manbaga faqat botni birinchi sozlagan odam aylantira oladi.")
         if not is_admin(chat, int(TOKEN.split(":")[0])):
             return reply("Avval meni shu guruhda admin qiling, keyin buyruqni qayta yozing.")
         if chat not in S["sources"]:
+            disconnect(chat)
             S["sources"].append(chat)
         text = f"✅ Buyurtmalarni shu guruhdan olaman. Ulangan manbalar: {len(S['sources'])} ta."
     else:
         # Yangi qabul guruhini faqat birinchi sozlagan odam qo'shadi:
         # begona odam mijozlar chekini o'z guruhiga olib ketmasin
-        if S["targets"] and chat not in S["targets"] and (S["owner"] is None or user != S["owner"]):
+        if S["targets"] and chat not in S["targets"] and not is_owner(user):
             return reply("Yangi qabul guruhini faqat botni birinchi sozlagan odam qo'sha oladi.")
         S["owner"] = S["owner"] or user
         if chat not in S["targets"]:
+            disconnect(chat)
             S["targets"].append(chat)
-        if chat in S["sources"]:
-            S["sources"].remove(chat)
         text = f"✅ 1C cheklarini shu guruhga yuboraman. Ulangan qabul guruhlari: {len(S['targets'])} ta."
     save()
     log(f"/{role}: {msg['chat'].get('title')} ({chat})")
@@ -250,8 +275,7 @@ def main():
                 if "message" in u:
                     handle(u["message"])
                 elif "my_chat_member" in u:
-                    m = u["my_chat_member"]
-                    log(f"Guruh: {m['chat'].get('title')} ({m['chat']['id']}), botning holati: {m['new_chat_member']['status']}")
+                    membership(u["my_chat_member"])
             except Exception:  # bitta xato xabar botni to'xtatmasin
                 log(traceback.format_exc())
         if updates:
